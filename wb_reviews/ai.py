@@ -1,14 +1,12 @@
-"""Генерация ответов на отзывы с помощью Claude."""
+"""Генерация ответов на отзывы с помощью ИИ (Gemini или Claude)."""
 
 from __future__ import annotations
 
 import os
-
-import anthropic
+import time
 
 from .wb_client import Review
 
-MODEL = os.environ.get("CLAUDE_MODEL", "claude-opus-5")
 
 SYSTEM_PROMPT = """Ты — менеджер по работе с покупателями магазина «{shop}» на Wildberries.
 Пишешь публичный ответ продавца на отзыв покупателя. Ответ увидят все будущие покупатели,
@@ -42,15 +40,77 @@ def build_user_message(review: Review) -> str:
     return "\n".join(parts)
 
 
+def build_system_prompt(shop_name: str, shop_notes: str = "") -> str:
+    notes = f"\nЗаметки магазина (можно использовать как факты):\n{shop_notes}\n" if shop_notes else ""
+    return SYSTEM_PROMPT.format(shop=shop_name, notes=notes)
+
+
+def make_writer(shop_name: str, shop_notes: str = ""):
+    """Gemini, если задан GEMINI_API_KEY, иначе Claude."""
+    if os.environ.get("GEMINI_API_KEY"):
+        return GeminiReplyWriter(shop_name, shop_notes)
+    return ReplyWriter(shop_name, shop_notes)
+
+
+class GeminiReplyWriter:
+    def __init__(self, shop_name: str, shop_notes: str = "", client=None):
+        if client is None:
+            from google import genai
+
+            client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        self.client = client
+        self.system = build_system_prompt(shop_name, shop_notes)
+        self.model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        # Бесплатный тариф Gemini разрешает около 10 запросов в минуту.
+        self.pause = float(os.environ.get("GEMINI_PAUSE_SEC", "7"))
+        self._last_call = 0.0
+
+    def _generate(self, review: Review):
+        from google.genai import types
+
+        wait = self.pause - (time.monotonic() - self._last_call)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_call = time.monotonic()
+        return self.client.models.generate_content(
+            model=self.model,
+            contents=build_user_message(review),
+            config=types.GenerateContentConfig(
+                system_instruction=self.system,
+                max_output_tokens=1024,
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+            ),
+        )
+
+    def write(self, review: Review) -> str:
+        from google.genai import errors
+
+        try:
+            response = self._generate(review)
+        except errors.ClientError as exc:
+            if exc.code != 429:
+                raise
+            time.sleep(60)  # упёрлись в лимит бесплатного тарифа — ждём минуту и пробуем ещё раз
+            response = self._generate(review)
+        text = (response.text or "").strip()
+        if not text:
+            raise RuntimeError("Gemini вернул пустой ответ (возможно, сработал фильтр) — ответьте вручную.")
+        return text[:1000]
+
+
 class ReplyWriter:
-    def __init__(self, shop_name: str, shop_notes: str = "", client: anthropic.Anthropic | None = None):
-        self.client = client or anthropic.Anthropic()
-        notes = f"\nЗаметки магазина (можно использовать как факты):\n{shop_notes}\n" if shop_notes else ""
-        self.system = SYSTEM_PROMPT.format(shop=shop_name, notes=notes)
+    def __init__(self, shop_name: str, shop_notes: str = "", client=None):
+        if client is None:
+            import anthropic
+
+            client = anthropic.Anthropic()
+        self.client = client
+        self.system = build_system_prompt(shop_name, shop_notes)
+        self.model = os.environ.get("CLAUDE_MODEL", "claude-opus-5")
 
     def write(self, review: Review) -> str:
         response = self.client.beta.messages.create(
-            model=MODEL,
+            model=self.model,
             max_tokens=16000,
             thinking={"type": "adaptive"},
             output_config={"effort": "low"},

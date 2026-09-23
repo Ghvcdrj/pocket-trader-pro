@@ -15,7 +15,7 @@ import os
 import sys
 from pathlib import Path
 
-from .ai import ReplyWriter
+from .ai import make_writer
 from .wb_client import Review, WBClient
 
 DEMO_REVIEWS = [
@@ -46,7 +46,7 @@ def main(argv: list[str] | None = None) -> int:
 
     load_env()
     shop = os.environ.get("SHOP_NAME", "Наш магазин")
-    writer = ReplyWriter(shop, os.environ.get("SHOP_NOTES", ""))
+    writer = make_writer(shop, os.environ.get("SHOP_NOTES", ""))
 
     if args.demo:
         reviews, wb = DEMO_REVIEWS, None
