@@ -95,3 +95,14 @@ def test_gemini_retries_on_rate_limit(monkeypatch):
 def test_make_writer_picks_gemini_when_key_set(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "x")
     assert isinstance(ai.make_writer("Shop"), GeminiReplyWriter)
+
+
+def test_setup_saves_key_into_env(monkeypatch, tmp_path):
+    from wb_reviews import setup
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env.example").write_text("GEMINI_API_KEY=\nWB_TOKEN=\n", encoding="utf-8")
+    monkeypatch.setattr("builtins.input", lambda prompt: ' "AIza-test" ')
+    assert setup.main(["ai"]) == 0
+    assert setup.read_env()["GEMINI_API_KEY"] == "AIza-test"
+    assert setup.read_env()["WB_TOKEN"] == ""
