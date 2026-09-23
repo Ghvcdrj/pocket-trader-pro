@@ -1,0 +1,66 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from wb_reviews import __main__ as cli
+from wb_reviews.ai import ReplyWriter, build_user_message
+from wb_reviews.wb_client import Review, WBClient
+
+API_ITEM = {
+    "id": "abc",
+    "productValuation": 5,
+    "text": "Отлично",
+    "pros": "Цена",
+    "cons": None,
+    "userName": "Анна",
+    "productDetails": {"productName": "Платье", "brandName": "Lumiere"},
+}
+
+
+def fake_claude(text="Спасибо, Анна!", stop_reason="end_turn"):
+    client = MagicMock()
+    client.beta.messages.create.return_value = SimpleNamespace(
+        stop_reason=stop_reason, content=[SimpleNamespace(type="text", text=text)]
+    )
+    return client
+
+
+def test_review_from_api():
+    r = Review.from_api(API_ITEM)
+    assert (r.id, r.rating, r.cons, r.product_name) == ("abc", 5, "", "Платье")
+
+
+def test_client_fetches_and_answers():
+    session = MagicMock()
+    session.headers = {}
+    session.get.return_value.json.return_value = {"data": {"feedbacks": [API_ITEM]}, "error": False}
+    wb = WBClient("tok", session)
+    assert [r.id for r in wb.unanswered()] == ["abc"]
+    assert session.get.call_args.kwargs["params"]["isAnswered"] == "false"
+    wb.answer("abc", "Спасибо")
+    assert session.post.call_args.kwargs["json"] == {"id": "abc", "text": "Спасибо"}
+
+
+def test_user_message_includes_details():
+    msg = build_user_message(Review.from_api(API_ITEM))
+    assert "Оценка: 5 из 5" in msg and "Достоинства: Цена" in msg and "Недостатки" not in msg
+
+
+def test_writer_returns_text_and_handles_refusal():
+    review = Review.from_api(API_ITEM)
+    assert ReplyWriter("Shop", client=fake_claude()).write(review) == "Спасибо, Анна!"
+    try:
+        ReplyWriter("Shop", client=fake_claude(stop_reason="refusal")).write(review)
+        raise AssertionError("expected error")
+    except RuntimeError:
+        pass
+
+
+def test_cli_only_publishes_high_ratings(monkeypatch, tmp_path):
+    wb = MagicMock()
+    wb.unanswered.return_value = [Review.from_api(API_ITEM), Review.from_api({**API_ITEM, "id": "bad", "productValuation": 1})]
+    monkeypatch.setenv("WB_TOKEN", "tok")
+    monkeypatch.setattr(cli, "WBClient", lambda token: wb)
+    monkeypatch.setattr(cli, "ReplyWriter", lambda *a: SimpleNamespace(write=lambda r: "ok"))
+    assert cli.main(["--send", "--out", str(tmp_path / "d.csv")]) == 0
+    wb.answer.assert_called_once_with("abc", "ok")
+    assert "черновик" in (tmp_path / "d.csv").read_text(encoding="utf-8-sig")
